@@ -1,3 +1,4 @@
+import { appendToMapList } from "../appendToMapList.js";
 import { z } from "zod";
 import {
   RUST_PRODUCER_DEFAULTS,
@@ -168,6 +169,8 @@ export const rustBinarySchema = z
   .strictObject({
     artifact: z.strictObject({
       path: localPathStringSchema,
+      /** Source-host basename, retained for projection on other hosts. Older Evidence may omit it. */
+      file_name: localPathStringSchema.exactOptional(),
       sha256: digestSchema,
       bytes: index,
     }),
@@ -280,9 +283,7 @@ const checkPackages = (
       );
       continue;
     }
-    const grouped = edgesByPackage.get(edge.from_index);
-    if (grouped === undefined) edgesByPackage.set(edge.from_index, [edge]);
-    else grouped.push(edge);
+    appendToMapList(edgesByPackage, edge.from_index, edge);
   }
   for (const [packageIndex, pkg] of metadata.packages.entries()) {
     if (pkg.root) roots.push(packageIndex);

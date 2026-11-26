@@ -1,7 +1,9 @@
 import type { Element, Node } from "@xmldom/xmldom";
 
+import { hasSqliteHeader } from "../sqliteFormat.js";
 import { isExactJsonNumber } from "../exactJsonNumber.js";
-import type { JsonValue } from "../jsonValue.js";
+import { jsonValueExceedsDepth, type JsonValue } from "../jsonValue.js";
+import { hostRangeErrorKind } from "../parseFailure.js";
 import {
   DESKTOP_VIEW_DEFAULTS,
   desktopViewByteDisplay,
@@ -37,7 +39,6 @@ export type DesktopStateFormat =
   | "zip"
   | "binary";
 
-const SQLITE_HEADER = "SQLite format 3\0";
 /** Files beside a SQLite database that hold or undo its committed changes. */
 export const SQLITE_SIDECARS = [
   { suffix: "-wal", label: "write-ahead log" },
@@ -297,14 +298,16 @@ export const textSyntaxFormat = (
   return "text";
 };
 
+const LATIN1_DECODER = new TextDecoder("latin1");
+
 /** Pick the reader for one retained file from its leading bytes and name. */
 export const detectStateFormat = (
   path: string,
   bytes: Uint8Array,
   policy: DesktopViewPolicy = DESKTOP_VIEW_DEFAULTS,
 ): DesktopStateFormat => {
-  const header = new TextDecoder("latin1").decode(bytes.subarray(0, 16));
-  if (header === SQLITE_HEADER) return "sqlite";
+  if (hasSqliteHeader(bytes)) return "sqlite";
+  const header = LATIN1_DECODER.decode(bytes.subarray(0, 16));
   if (header.startsWith(GVDB_HEADER)) return "dconf";
   if (
     hasZipLocalHeader(bytes) ||
@@ -329,50 +332,38 @@ export const detectStateFormat = (
 };
 
 /** An object's own values one at a time, without copying them into an array. */
-function* ownValues(record: Record<string, JsonValue>): Generator<JsonValue> {
-  for (const key in record)
-    if (Object.hasOwn(record, key)) yield record[key] ?? null;
-}
-
-/**
- * Whether a parsed JSON value nests deeper than a limit, checked without
- * recursion: a value's depth is the number of levels open above it, each
- * walked by one iterator, so no container's members are copied or queued.
- */
-export const deeperThan = (root: JsonValue, limit: number): boolean => {
-  const levels: Iterator<JsonValue>[] = [[root].values()];
-  for (let level = levels.at(-1); level !== undefined; level = levels.at(-1)) {
-    const next = level.next();
-    if (next.done === true) levels.pop();
-    else if (levels.length - 1 > limit) return true;
-    else if (Array.isArray(next.value)) levels.push(next.value.values());
-    else if (typeof next.value === "object" && next.value !== null)
-      levels.push(ownValues(next.value));
-  }
-  return false;
-};
-
 /** A JSON file's value, refused when a number would be rounded or it nests too deeply. */
 const jsonView = (
   text: string,
   policy: DesktopViewPolicy,
 ): Result<JsonValue, string> => {
+  const tooDeep = `nested deeper than the ${String(policy.json_depth)} levels a JSON view keeps`;
   let rounded = false;
   const parsed = safeParseJson(text, (_key, value, context) => {
     if (typeof value === "number" && !isExactJsonNumber(value, context?.source))
       rounded = true;
     return value;
   });
-  if (!parsed.ok) return parsed;
+  if (!parsed.ok) {
+    // The native reviver walks recursively and can exhaust the stack before
+    // the view checks depth. Parse without it only to verify the depth refusal.
+    if (hostRangeErrorKind(parsed.cause) === "stack-overflow") {
+      const structure = safeParseJson(text);
+      if (
+        structure.ok &&
+        jsonValueExceedsDepth(structure.value as JsonValue, policy.json_depth)
+      )
+        return err(tooDeep);
+    }
+    return parsed;
+  }
   if (rounded)
     return err(
       "a number in it cannot be read exactly, such as an integer above 2^53",
     );
   const value = parsed.value as JsonValue;
-  return deeperThan(value, policy.json_depth)
-    ? err(
-        `nested deeper than the ${String(policy.json_depth)} levels a JSON view keeps`,
-      )
+  return jsonValueExceedsDepth(value, policy.json_depth)
+    ? err(tooDeep)
     : ok(value);
 };
 
@@ -381,12 +372,23 @@ export const textView = (
   text: string,
   policy: DesktopViewPolicy = DESKTOP_VIEW_DEFAULTS,
 ): JsonValue => {
-  const lines = text.split(desktopLineBreak);
-  if (lines.at(-1) === "") lines.pop();
+  const lines: string[] = [];
+  let lineCount = 0;
+  let start = 0;
+  for (const delimiter of text.matchAll(desktopLineBreak)) {
+    if (lines.length < policy.text_lines)
+      lines.push(text.slice(start, delimiter.index));
+    lineCount += 1;
+    start = delimiter.index + delimiter[0].length;
+  }
+  if (start < text.length) {
+    if (lines.length < policy.text_lines) lines.push(text.slice(start));
+    lineCount += 1;
+  }
   return {
-    lines: lines.slice(0, policy.text_lines),
-    line_count: lines.length,
-    truncated: lines.length > policy.text_lines,
+    lines,
+    line_count: lineCount,
+    truncated: lineCount > policy.text_lines,
   };
 };
 
